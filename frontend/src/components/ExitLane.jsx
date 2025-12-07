@@ -1,18 +1,26 @@
-import { useState } from 'react';
-import { ArrowUpCircle, CheckCircle2, XCircle, Clock, Calendar, Timer, Bike, LogOut } from 'lucide-react';
+import { useState, useRef } from 'react';
+import { ArrowUpCircle, CheckCircle2, XCircle, Clock, Calendar, Timer, Bike, LogOut, Camera, Upload, Zap, X } from 'lucide-react';
 import parkingLogService from '../../services/parkingLogService';
 
 function ExitLane({ onExitProcessed }) {
   const [formData, setFormData] = useState({
     cardId: '',
     exitLicensePlate: '',
-    exitImage: ''
+    exitImage: '',
+    exitImageData: null, // Store base64 image data
+    exitImageFile: null  // Store file for upload
   });
   const [isProcessing, setIsProcessing] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState('');
   const [exitTime, setExitTime] = useState(null);
   const [isConfirming, setIsConfirming] = useState(false);
+  const [isRecognizing, setIsRecognizing] = useState(false);
+  const [recognitionError, setRecognitionError] = useState('');
+  const [showWebcam, setShowWebcam] = useState(false);
+  const [stream, setStream] = useState(null);
+  const videoRef = useRef(null);
+  const canvasRef = useRef(null);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -42,7 +50,7 @@ function ExitLane({ onExitProcessed }) {
           message: exitResult.message
         });
         // Clear form inputs after successful processing
-        setFormData({ cardId: '', exitLicensePlate: '', exitImage: '' });
+        setFormData({ cardId: '', exitLicensePlate: '', exitImage: '', exitImageData: null, exitImageFile: null });
         // Don't refresh data yet - wait for confirmation
       } else {
         setError(exitResult.error.message);
@@ -67,6 +75,126 @@ function ExitLane({ onExitProcessed }) {
       console.error('Error processing exit:', err);
     } finally {
       setIsProcessing(false);
+    }
+  };
+
+  // Handle image upload for license plate recognition at exit
+  const handleImageUpload = async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    setIsRecognizing(true);
+    setRecognitionError('');
+
+    try {
+      const result = await parkingLogService.recognizeFromImage(file);
+
+      if (result.success) {
+        // Auto-fill exit license plate and store both imageData and file
+        setFormData({
+          ...formData,
+          exitLicensePlate: result.data.licensePlate,
+          exitImageData: result.data.imageData, // base64 from backend
+          exitImageFile: file // original file for upload
+        });
+      }
+    } catch (err) {
+      const errorMsg = err.response?.data?.error?.message || 'Không thể nhận diện biển số từ ảnh';
+      setRecognitionError(errorMsg);
+      setTimeout(() => setRecognitionError(''), 5000);
+      console.error('Recognition error:', err);
+    } finally {
+      setIsRecognizing(false);
+      // Reset file input
+      e.target.value = '';
+    }
+  };
+
+  // Open webcam dialog
+  const openWebcam = async () => {
+    setShowWebcam(true);
+    setRecognitionError('');
+
+    try {
+      const mediaStream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: 'environment',
+          width: { ideal: 1280 },
+          height: { ideal: 720 }
+        }
+      });
+      setStream(mediaStream);
+
+      // Set video stream after a short delay to ensure ref is ready
+      setTimeout(() => {
+        if (videoRef.current) {
+          videoRef.current.srcObject = mediaStream;
+        }
+      }, 100);
+    } catch (err) {
+      console.error('Camera access error:', err);
+      setRecognitionError('Không thể truy cập camera. Vui lòng cho phép quyền camera trong trình duyệt.');
+      setShowWebcam(false);
+    }
+  };
+
+  // Close webcam and stop stream
+  const closeWebcam = () => {
+    if (stream) {
+      stream.getTracks().forEach(track => track.stop());
+      setStream(null);
+    }
+    setShowWebcam(false);
+  };
+
+  // Capture photo from webcam
+  const capturePhoto = async () => {
+    if (!videoRef.current || !canvasRef.current) return;
+
+    setIsRecognizing(true);
+    setRecognitionError('');
+
+    try {
+      // Draw video frame to canvas
+      const video = videoRef.current;
+      const canvas = canvasRef.current;
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(video, 0, 0);
+
+      // Convert canvas to blob
+      canvas.toBlob(async (blob) => {
+        try {
+          // Create file from blob
+          const file = new File([blob], 'webcam-capture.jpg', { type: 'image/jpeg' });
+
+          // Send to recognition service
+          const result = await parkingLogService.recognizeFromImage(file);
+
+          if (result.success) {
+            // Auto-fill exit license plate and image
+            setFormData({
+              ...formData,
+              exitLicensePlate: result.data.licensePlate,
+              exitImageData: result.data.imageData,
+              exitImageFile: file
+            });
+            closeWebcam();
+          }
+        } catch (err) {
+          const errorMsg = err.response?.data?.error?.message || 'Không thể nhận diện biển số từ ảnh';
+          setRecognitionError(errorMsg);
+          setTimeout(() => setRecognitionError(''), 5000);
+          console.error('Recognition error:', err);
+        } finally {
+          setIsRecognizing(false);
+        }
+      }, 'image/jpeg', 0.95);
+    } catch (err) {
+      setRecognitionError('Lỗi khi chụp ảnh từ webcam');
+      setIsRecognizing(false);
+      console.error('Capture error:', err);
     }
   };
 
@@ -133,6 +261,76 @@ function ExitLane({ onExitProcessed }) {
         <h2 className="text-xl font-semibold">Làn Ra - Xe Máy</h2>
       </div>
 
+      {/* Webcam Modal */}
+      {showWebcam && (
+        <div className="fixed inset-0 bg-black bg-opacity-75 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl max-w-3xl w-full max-h-[90vh] overflow-hidden shadow-2xl">
+            <div className="bg-green-600 text-white p-4 flex items-center justify-between">
+              <h3 className="text-lg font-semibold flex items-center gap-2">
+                <Camera size={20} />
+                Chụp Camera & Nhận Diện (Exit)
+              </h3>
+              <button
+                onClick={closeWebcam}
+                className="text-white hover:bg-green-700 p-2 rounded-lg transition-colors"
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <div className="p-4">
+              {recognitionError && (
+                <div className="mb-3 bg-red-50 border border-red-200 text-red-700 px-3 py-2 rounded text-sm">
+                  ⚠️ {recognitionError}
+                </div>
+              )}
+
+              <div className="relative bg-black rounded-lg overflow-hidden mb-4">
+                <video
+                  ref={videoRef}
+                  autoPlay
+                  playsInline
+                  className="w-full h-auto"
+                  style={{ maxHeight: '60vh' }}
+                />
+                <canvas ref={canvasRef} className="hidden" />
+
+                {/* Capture overlay guide */}
+                <div className="absolute inset-0 pointer-events-none">
+                  <div className="absolute inset-0 flex items-center justify-center">
+                    <div className="border-4 border-green-400 rounded-lg w-3/4 h-1/2 opacity-50"></div>
+                  </div>
+                  <div className="absolute bottom-4 left-0 right-0 text-center">
+                    <p className="text-white text-sm bg-black bg-opacity-50 inline-block px-3 py-1 rounded">
+                      Đặt biển số xe vào khung hình
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex gap-3">
+                <button
+                  onClick={closeWebcam}
+                  className="flex-1 px-4 py-3 bg-gray-500 text-white rounded-lg hover:bg-gray-600 transition-colors font-medium"
+                >
+                  Hủy
+                </button>
+                <button
+                  onClick={capturePhoto}
+                  disabled={isRecognizing}
+                  className={`flex-1 px-4 py-3 rounded-lg font-medium transition-all ${isRecognizing
+                    ? 'bg-gray-300 text-gray-600 cursor-not-allowed'
+                    : 'bg-green-600 text-white hover:bg-green-700 hover:shadow-lg'
+                    }`}
+                >
+                  {isRecognizing ? 'Đang nhận diện...' : 'Chụp & Nhận Diện'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Scrollable Content */}
       <div className="flex-1 overflow-y-auto">
         {/* Exit Form */}
@@ -167,6 +365,60 @@ function ExitLane({ onExitProcessed }) {
               <label className="block text-sm font-medium text-gray-700 mb-1">
                 Biển số xe (Nhận diện) <span className="text-red-500">*</span>
               </label>
+
+              {/* Auto-Recognition Tool for Exit */}
+              <div className="mb-2 p-2 bg-blue-50 rounded-lg border border-blue-200">
+                {recognitionError && (
+                  <div className="mb-2 bg-red-50 border border-red-200 text-red-700 px-2 py-1 rounded text-xs">
+                    ⚠️ {recognitionError}
+                  </div>
+                )}
+
+                <div className="flex gap-2">
+                  <label className="flex-1">
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={handleImageUpload}
+                      className="hidden"
+                      disabled={isRecognizing || isProcessing}
+                    />
+                    <div className={`w-full px-3 py-2 rounded-lg text-center cursor-pointer flex items-center justify-center gap-2 transition-all text-sm ${isRecognizing || isProcessing
+                      ? 'bg-gray-300 text-gray-600 cursor-not-allowed'
+                      : 'bg-blue-500 text-white hover:bg-blue-600 hover:shadow-md'
+                      }`}>
+                      <Upload size={16} />
+                      {isRecognizing ? 'Đang nhận diện...' : 'Upload Ảnh'}
+                    </div>
+                  </label>
+
+                  <button
+                    type="button"
+                    onClick={openWebcam}
+                    disabled={isRecognizing || isProcessing}
+                    className={`flex-1 px-3 py-2 rounded-lg flex items-center justify-center gap-2 transition-all text-sm ${isRecognizing || isProcessing
+                      ? 'bg-gray-300 text-gray-600 cursor-not-allowed'
+                      : 'bg-green-500 text-white hover:bg-green-600 hover:shadow-md'
+                      }`}
+                  >
+                    <Camera size={16} />
+                    Chụp Camera
+                  </button>
+                </div>
+              </div>
+
+              {/* Image Preview */}
+              {formData.exitImageData && (
+                <div className="mb-2 p-3 bg-white rounded-lg border border-blue-300">
+                  <p className="text-sm font-medium text-gray-700 mb-2">Ảnh đã chọn:</p>
+                  <img
+                    src={formData.exitImageData}
+                    alt="Exit Vehicle"
+                    className="w-full h-200 object-cover rounded-lg border border-gray-200"
+                  />
+                </div>
+              )}
+
               <input
                 type="text"
                 required
@@ -177,21 +429,6 @@ function ExitLane({ onExitProcessed }) {
                 disabled={isProcessing}
               />
             </div>
-
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                URL Hình ảnh xe ra (tùy chọn)
-              </label>
-              <input
-                type="text"
-                value={formData.exitImage}
-                onChange={(e) => setFormData({ ...formData, exitImage: e.target.value })}
-                placeholder="https://example.com/exit-image.jpg"
-                className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
-                disabled={isProcessing}
-              />
-            </div>
-
             {exitTime && (
               <div className="bg-blue-100 p-3 rounded-lg border border-blue-200">
                 <div className="flex justify-between items-center">
@@ -270,56 +507,6 @@ function ExitLane({ onExitProcessed }) {
                     Cho phép xe ra - Biển số khớp
                   </span>
                 </div>
-
-                {/* Image Comparison - Success Case */}
-                {(result.data.image || result.data.exitImage) && (
-                  <div className="mt-3 border-t pt-3">
-                    <p className="text-xs text-center mb-2 text-gray-600 font-semibold">Đối Chiếu Hình Ảnh</p>
-                    <div className="grid grid-cols-2 gap-2">
-                      {/* Entry Image */}
-                      <div className="bg-gray-50 p-2 rounded-lg border border-gray-200">
-                        <p className="text-xs text-center mb-1 text-emerald-600 font-semibold">Ảnh vào</p>
-                        <div className="bg-white rounded h-32 overflow-hidden border border-gray-200">
-                          {result.data.image ? (
-                            <img
-                              src={result.data.image}
-                              alt="Entry"
-                              className="w-full h-full object-contain"
-                            />
-                          ) : (
-                            <div className="flex items-center justify-center h-full text-gray-400 text-xs">
-                              Không có ảnh
-                            </div>
-                          )}
-                        </div>
-                        <p className="text-xs text-center mt-1 text-gray-500">
-                          {formatTime(result.data.entryTime)}
-                        </p>
-                      </div>
-
-                      {/* Exit Image */}
-                      <div className="bg-gray-50 p-2 rounded-lg border border-gray-200">
-                        <p className="text-xs text-center mb-1 text-blue-600 font-semibold">Ảnh ra</p>
-                        <div className="bg-white rounded h-32 overflow-hidden border border-gray-200">
-                          {result.data.exitImage ? (
-                            <img
-                              src={result.data.exitImage}
-                              alt="Exit"
-                              className="w-full h-full object-contain"
-                            />
-                          ) : (
-                            <div className="flex items-center justify-center h-full text-gray-400 text-xs">
-                              Không có ảnh
-                            </div>
-                          )}
-                        </div>
-                        <p className="text-xs text-center mt-1 text-gray-500">
-                          {formatTime(result.data.actualExitTime || result.data.exitTime)}
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-                )}
               </div>
             ) : (
               <div className="space-y-2">
@@ -346,59 +533,8 @@ function ExitLane({ onExitProcessed }) {
                 )}
                 <div className="bg-yellow-50 p-3 rounded-lg border border-yellow-200">
                   <p className="text-yellow-800 text-sm text-center">
-                    ⚠️ Không cho phép xe ra - Vui lòng kiểm tra lại
+                    Không cho phép xe ra - Vui lòng kiểm tra lại
                   </p>
-                </div>
-
-                {/* Image Comparison - Error Case */}
-                <div className="mt-3 border-t pt-3">
-                  <p className="text-xs text-center mb-2 text-gray-600 font-semibold">Đối Chiếu Hình Ảnh</p>
-                  <div className="grid grid-cols-2 gap-2">
-                    {/* Entry Image - từ database nếu có error details */}
-                    <div className="bg-gray-50 p-2 rounded-lg border border-gray-200">
-                      <p className="text-xs text-center mb-1 text-emerald-600 font-semibold">Ảnh vào (DB)</p>
-                      <div className="bg-white rounded h-32 overflow-hidden border border-gray-200">
-                        {result.error?.entryImage ? (
-                          <img
-                            src={result.error.entryImage}
-                            alt="Entry from DB"
-                            className="w-full h-full object-contain"
-                          />
-                        ) : (
-                          <div className="flex items-center justify-center h-full text-gray-400 text-xs">
-                            Không có ảnh vào
-                          </div>
-                        )}
-                      </div>
-                      {result.error?.details && (
-                        <p className="text-xs text-center mt-1 text-gray-500">
-                          Biển số: {result.error.details.entry}
-                        </p>
-                      )}
-                    </div>
-
-                    {/* Exit Image */}
-                    <div className="bg-gray-50 p-2 rounded-lg border border-gray-200">
-                      <p className="text-xs text-center mb-1 text-red-600 font-semibold">Ảnh ra (Nhận diện)</p>
-                      <div className="bg-white rounded h-32 overflow-hidden border border-gray-200">
-                        {result.exitImage ? (
-                          <img
-                            src={result.exitImage}
-                            alt="Exit attempt"
-                            className="w-full h-full object-contain"
-                          />
-                        ) : (
-                          <div className="flex items-center justify-center h-full text-gray-400 text-xs">
-                            Không có ảnh ra
-                          </div>
-                        )}
-                      </div>
-                      <p className="text-xs text-center mt-1 text-gray-500">
-                        {formatTime(result.exitTime)}
-                        {result.error?.details && ` - ${result.error.details.exit}`}
-                      </p>
-                    </div>
-                  </div>
                 </div>
               </div>
             )}

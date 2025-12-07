@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react';
-import { ArrowDownCircle, Clock, Calendar, Bike, Plus, X } from 'lucide-react';
+import { useState, useEffect, useRef } from 'react';
+import { ArrowDownCircle, Clock, Calendar, Bike, Plus, X, Camera, Upload, Zap } from 'lucide-react';
 import parkingLogService from '../../services/parkingLogService';
 
 function EntryLane({ latestEntry, allEntries, onEntryAdded }) {
@@ -7,12 +7,19 @@ function EntryLane({ latestEntry, allEntries, onEntryAdded }) {
   const [formData, setFormData] = useState({
     licensePlate: '',
     cardId: '',
-    image: ''
+    imageData: null, // Store base64 image data
+    imageFile: null  // Store file for upload
   });
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [selectedEntry, setSelectedEntry] = useState(null);
+  const [isRecognizing, setIsRecognizing] = useState(false);
+  const [recognitionError, setRecognitionError] = useState('');
+  const [showWebcam, setShowWebcam] = useState(false);
+  const [stream, setStream] = useState(null);
+  const videoRef = useRef(null);
+  const canvasRef = useRef(null);
 
   // Tự động cập nhật selectedEntry khi có xe mới vào (latestEntry thay đổi)
   useEffect(() => {
@@ -45,17 +52,26 @@ function EntryLane({ latestEntry, allEntries, onEntryAdded }) {
     setIsSubmitting(true);
 
     try {
-      const result = await parkingLogService.createLog({
-        licensePlate: formData.licensePlate.toUpperCase(),
-        cardId: formData.cardId,
-        image: formData.image || null
-      });
+      // Create FormData to send image file
+      const submitData = new FormData();
+      submitData.append('licensePlate', formData.licensePlate.toUpperCase());
+      submitData.append('cardId', formData.cardId);
+
+      // Add image file if exists
+      if (formData.imageFile) {
+        submitData.append('image', formData.imageFile);
+      } else if (formData.imageData) {
+        // If only base64 data (from camera), send as string
+        submitData.append('imageData', formData.imageData);
+      }
+
+      const result = await parkingLogService.createLog(submitData);
 
       if (result.success) {
         // Show success message
         setSuccess(`Xe ${formData.licensePlate.toUpperCase()} đã vào bãi thành công!`);
         // Reset form
-        setFormData({ licensePlate: '', cardId: '', image: '' });
+        setFormData({ licensePlate: '', cardId: '', imageData: null, imageFile: null });
         setShowForm(false);
         // Notify parent to refresh data - MUST run to update list
         if (onEntryAdded) {
@@ -75,6 +91,132 @@ function EntryLane({ latestEntry, allEntries, onEntryAdded }) {
       setIsSubmitting(false);
     }
   };
+
+  // Handle image upload for license plate recognition
+  const handleImageUpload = async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    setIsRecognizing(true);
+    setError('');
+    setRecognitionError('');
+
+    try {
+      const result = await parkingLogService.recognizeFromImage(file);
+
+      if (result.success) {
+        // Auto-fill license plate and store both imageData and file
+        setFormData({
+          ...formData,
+          licensePlate: result.data.licensePlate,
+          imageData: result.data.imageData, // base64 from backend
+          imageFile: file // original file for upload
+        });
+        setSuccess(`Nhận diện thành công: ${result.data.licensePlate} (độ tin cậy: ${(result.data.confidence * 100).toFixed(0)}%)`);
+        setTimeout(() => setSuccess(''), 4000);
+      }
+    } catch (err) {
+      const errorMsg = err.response?.data?.error?.message || 'Không thể nhận diện biển số từ ảnh';
+      setRecognitionError(errorMsg);
+      setTimeout(() => setRecognitionError(''), 5000);
+      console.error('Recognition error:', err);
+    } finally {
+      setIsRecognizing(false);
+      // Reset file input
+      e.target.value = '';
+    }
+  };
+
+  // Open webcam dialog
+  const openWebcam = async () => {
+    setShowWebcam(true);
+    setRecognitionError('');
+
+    try {
+      const mediaStream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: 'environment',
+          width: { ideal: 1280 },
+          height: { ideal: 720 }
+        }
+      });
+      setStream(mediaStream);
+
+      // Set video stream after a short delay to ensure ref is ready
+      setTimeout(() => {
+        if (videoRef.current) {
+          videoRef.current.srcObject = mediaStream;
+        }
+      }, 100);
+    } catch (err) {
+      console.error('Camera access error:', err);
+      setRecognitionError('Không thể truy cập camera. Vui lòng cho phép quyền camera trong trình duyệt.');
+      setShowWebcam(false);
+    }
+  };
+
+  // Close webcam and stop stream
+  const closeWebcam = () => {
+    if (stream) {
+      stream.getTracks().forEach(track => track.stop());
+      setStream(null);
+    }
+    setShowWebcam(false);
+  };
+
+  // Capture photo from webcam
+  const capturePhoto = async () => {
+    if (!videoRef.current || !canvasRef.current) return;
+
+    setIsRecognizing(true);
+    setRecognitionError('');
+
+    try {
+      // Draw video frame to canvas
+      const video = videoRef.current;
+      const canvas = canvasRef.current;
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(video, 0, 0);
+
+      // Convert canvas to blob
+      canvas.toBlob(async (blob) => {
+        try {
+          // Create file from blob
+          const file = new File([blob], 'webcam-capture.jpg', { type: 'image/jpeg' });
+
+          // Send to recognition service
+          const result = await parkingLogService.recognizeFromImage(file);
+
+          if (result.success) {
+            // Auto-fill license plate and image
+            setFormData({
+              ...formData,
+              licensePlate: result.data.licensePlate,
+              imageData: result.data.imageData,
+              imageFile: file
+            });
+            setSuccess(`Chụp và nhận diện thành công: ${result.data.licensePlate} (độ tin cậy: ${(result.data.confidence * 100).toFixed(0)}%)`);
+            setTimeout(() => setSuccess(''), 4000);
+            closeWebcam();
+          }
+        } catch (err) {
+          const errorMsg = err.response?.data?.error?.message || 'Không thể nhận diện biển số từ ảnh';
+          setRecognitionError(errorMsg);
+          setTimeout(() => setRecognitionError(''), 5000);
+          console.error('Recognition error:', err);
+        } finally {
+          setIsRecognizing(false);
+        }
+      }, 'image/jpeg', 0.95);
+    } catch (err) {
+      setRecognitionError('Lỗi khi chụp ảnh từ webcam');
+      setIsRecognizing(false);
+      console.error('Capture error:', err);
+    }
+  };
+
   const formatTime = (dateString) => {
     if (!dateString) return 'N/A';
     return new Date(dateString).toLocaleTimeString('vi-VN', {
@@ -120,6 +262,60 @@ function EntryLane({ latestEntry, allEntries, onEntryAdded }) {
       {showForm && (
         <div className="m-4 p-4 bg-emerald-50 border border-emerald-200 rounded-lg">
           <h3 className="font-semibold mb-3 text-emerald-700">Thêm Xe Vào</h3>
+
+          {/* Auto-Recognition Tools */}
+          <div className="mb-4 p-3 bg-white rounded-lg border-2 border-emerald-300 shadow-sm">
+            {recognitionError && (
+              <div className="mb-2 bg-red-50 border border-red-200 text-red-700 px-3 py-2 rounded text-sm">
+                ⚠️ {recognitionError}
+              </div>
+            )}
+
+            <div className="flex gap-2">
+              <label className="flex-1">
+                <input
+                  type="file"
+                  accept="image/*"
+                  onChange={handleImageUpload}
+                  className="hidden"
+                  disabled={isRecognizing}
+                />
+                <div className={`w-full px-3 py-2 rounded-lg text-center cursor-pointer flex items-center justify-center gap-2 transition-all ${isRecognizing
+                  ? 'bg-gray-300 text-gray-600 cursor-not-allowed'
+                  : 'bg-blue-500 text-white hover:bg-blue-600 hover:shadow-md'
+                  }`}>
+                  <Upload size={16} />
+                  {isRecognizing ? 'Đang nhận diện...' : 'Upload Ảnh'}
+                </div>
+              </label>
+
+              <button
+                type="button"
+                onClick={openWebcam}
+                disabled={isRecognizing}
+                className={`flex-1 px-3 py-2 rounded-lg flex items-center justify-center gap-2 transition-all ${isRecognizing
+                  ? 'bg-gray-300 text-gray-600 cursor-not-allowed'
+                  : 'bg-green-500 text-white hover:bg-green-600 hover:shadow-md'
+                  }`}
+              >
+                <Camera size={16} />
+                Chụp Camera
+              </button>
+            </div>
+          </div>
+
+          {/* Image Preview */}
+          {formData.imageData && (
+            <div className="mb-3 p-3 bg-white rounded-lg border border-emerald-300">
+              <p className="text-sm font-medium text-gray-700 mb-2">📷 Ảnh đã chọn:</p>
+              <img
+                src={formData.imageData}
+                alt="Vehicle"
+                className="w-full h-200 object-cover rounded-lg border border-gray-200"
+              />
+            </div>
+          )}
+
           <form onSubmit={handleSubmit} className="space-y-3">
             {error && (
               <div className="bg-red-100 border border-red-300 text-red-700 px-3 py-2 rounded text-sm">
@@ -154,20 +350,6 @@ function EntryLane({ latestEntry, allEntries, onEntryAdded }) {
                 className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500"
               />
             </div>
-
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                URL Hình ảnh (tùy chọn)
-              </label>
-              <input
-                type="text"
-                value={formData.image}
-                onChange={(e) => setFormData({ ...formData, image: e.target.value })}
-                placeholder="https://example.com/image.jpg"
-                className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500"
-              />
-            </div>
-
             <button
               type="submit"
               disabled={isSubmitting}
@@ -179,13 +361,83 @@ function EntryLane({ latestEntry, allEntries, onEntryAdded }) {
         </div>
       )}
 
+      {/* Webcam Modal */}
+      {showWebcam && (
+        <div className="fixed inset-0 bg-black bg-opacity-75 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl max-w-3xl w-full max-h-[90vh] overflow-hidden shadow-2xl">
+            <div className="bg-green-600 text-white p-4 flex items-center justify-between">
+              <h3 className="text-lg font-semibold flex items-center gap-2">
+                <Camera size={20} />
+                Chụp Camera & Nhận Diện
+              </h3>
+              <button
+                onClick={closeWebcam}
+                className="text-white hover:bg-green-700 p-2 rounded-lg transition-colors"
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <div className="p-4">
+              {recognitionError && (
+                <div className="mb-3 bg-red-50 border border-red-200 text-red-700 px-3 py-2 rounded text-sm">
+                  ⚠️ {recognitionError}
+                </div>
+              )}
+
+              <div className="relative bg-black rounded-lg overflow-hidden mb-4">
+                <video
+                  ref={videoRef}
+                  autoPlay
+                  playsInline
+                  className="w-full h-auto"
+                  style={{ maxHeight: '60vh' }}
+                />
+                <canvas ref={canvasRef} className="hidden" />
+
+                {/* Capture overlay guide */}
+                <div className="absolute inset-0 pointer-events-none">
+                  <div className="absolute inset-0 flex items-center justify-center">
+                    <div className="border-4 border-green-400 rounded-lg w-3/4 h-1/2 opacity-50"></div>
+                  </div>
+                  <div className="absolute bottom-4 left-0 right-0 text-center">
+                    <p className="text-white text-sm bg-black bg-opacity-50 inline-block px-3 py-1 rounded">
+                      Đặt biển số xe vào khung hình
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex gap-3">
+                <button
+                  onClick={closeWebcam}
+                  className="flex-1 px-4 py-3 bg-gray-500 text-white rounded-lg hover:bg-gray-600 transition-colors font-medium"
+                >
+                  Hủy
+                </button>
+                <button
+                  onClick={capturePhoto}
+                  disabled={isRecognizing}
+                  className={`flex-1 px-4 py-3 rounded-lg font-medium transition-all ${isRecognizing
+                    ? 'bg-gray-300 text-gray-600 cursor-not-allowed'
+                    : 'bg-green-600 text-white hover:bg-green-700 hover:shadow-lg'
+                    }`}
+                >
+                  {isRecognizing ? 'Đang nhận diện...' : 'Chụp & Nhận Diện'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Scrollable Content */}
       <div className="flex-1 overflow-y-auto">
-        {/* Image Display - hiển thị ảnh từ database */}
-        <div className="m-4 bg-gray-100 rounded-lg overflow-hidden h-64 border border-gray-200 flex-shrink-0">
-          {(selectedEntry || latestEntry)?.image ? (
+        {/* Image Display - tăng kích thước hiển thị ảnh */}
+        <div className="m-4 bg-gray-100 rounded-lg overflow-hidden h-96 border border-gray-200 flex-shrink-0">
+          {(selectedEntry || latestEntry)?.imageData ? (
             <img
-              src={(selectedEntry || latestEntry).image}
+              src={(selectedEntry || latestEntry).imageData}
               alt="Entry vehicle"
               className="w-full h-full object-contain"
             />
@@ -204,6 +456,7 @@ function EntryLane({ latestEntry, allEntries, onEntryAdded }) {
               <Bike size={18} />
               Thông Tin Xe Máy Vào
             </h3>
+
             <div className="space-y-2">
               <div className="flex justify-between items-center bg-white p-3 rounded-lg border border-gray-200">
                 <span className="text-gray-600 text-sm">Biển số:</span>

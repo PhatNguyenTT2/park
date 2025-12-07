@@ -1,5 +1,30 @@
 const parkingLogsRouter = require('express').Router();
 const ParkingLog = require('../model/parkingLog');
+const LicensePlateClient = require('../utils/licensePlateClient');
+const multer = require('multer');
+const path = require('path');
+const fs = require('fs');
+
+// Setup multer to store in memory (for base64 conversion)
+const storage = multer.memoryStorage();
+
+const upload = multer({
+  storage: storage,
+  limits: {
+    fileSize: 5 * 1024 * 1024 // 5MB max for base64 storage
+  },
+  fileFilter: (req, file, cb) => {
+    const allowedTypes = /jpeg|jpg|png|bmp/;
+    const extname = allowedTypes.test(path.extname(file.originalname).toLowerCase());
+    const mimetype = allowedTypes.test(file.mimetype);
+
+    if (extname && mimetype) {
+      return cb(null, true);
+    } else {
+      cb(new Error('Only image files are allowed'));
+    }
+  }
+});
 
 /**
  * Parking Logs Controller - Minimal CRUD Approach
@@ -100,6 +125,157 @@ parkingLogsRouter.get('/', async (request, response) => {
 });
 
 /**
+ * POST /api/parking/logs/recognize
+ * Auto-recognize license plate from uploaded image
+ * Use case: Entry lane - upload image, get license plate automatically
+ */
+parkingLogsRouter.post('/recognize', upload.single('image'), async (request, response) => {
+  try {
+    if (!request.file) {
+      return response.status(400).json({
+        success: false,
+        error: {
+          message: 'No image uploaded',
+          code: 'NO_IMAGE'
+        }
+      });
+    }
+
+    // Convert buffer to base64
+    const imageBase64 = `data:${request.file.mimetype};base64,${request.file.buffer.toString('base64')}`;
+
+    // Save temporarily to disk for Python service
+    const tempDir = path.join(__dirname, '../temp');
+    if (!fs.existsSync(tempDir)) {
+      fs.mkdirSync(tempDir, { recursive: true });
+    }
+
+    const tempPath = path.join(tempDir, `${Date.now()}.jpg`);
+    fs.writeFileSync(tempPath, request.file.buffer);
+
+    // Call Python service to recognize license plate
+    const recognitionResult = await LicensePlateClient.recognizeFromFile(tempPath);
+
+    // Delete temp file
+    if (fs.existsSync(tempPath)) {
+      fs.unlinkSync(tempPath);
+    }
+
+    if (!recognitionResult.success) {
+      return response.status(422).json({
+        success: false,
+        error: {
+          message: 'Could not recognize license plate',
+          code: 'RECOGNITION_FAILED',
+          details: recognitionResult.error
+        }
+      });
+    }
+
+    // 🆕 Return data from Python service (includes imageData and imageMeta)
+    response.json({
+      success: true,
+      data: {
+        licensePlate: recognitionResult.licensePlate,
+        confidence: recognitionResult.confidence,
+        imageData: recognitionResult.imageData || imageBase64, // Use Python's base64 or fallback
+        imageMeta: recognitionResult.imageMeta || {
+          mimeType: request.file.mimetype,
+          size: request.file.size,
+          filename: request.file.originalname
+        },
+        timestamp: recognitionResult.timestamp
+      },
+      message: 'License plate recognized successfully'
+    });
+
+  } catch (error) {
+    console.error('Recognition endpoint error:', error);
+
+    response.status(500).json({
+      success: false,
+      error: {
+        message: 'Failed to process image',
+        code: 'PROCESSING_ERROR',
+        details: error.message
+      }
+    });
+  }
+});
+
+/**
+ * POST /api/parking/logs/recognize/camera
+ * Trigger camera to capture and recognize license plate
+ * Use case: Entry/Exit lane - capture from camera
+ */
+parkingLogsRouter.post('/recognize/camera', async (request, response) => {
+  try {
+    const { cameraId = 0 } = request.body;
+
+    const recognitionResult = await LicensePlateClient.recognizeFromCamera(cameraId);
+
+    if (!recognitionResult.success) {
+      return response.status(422).json({
+        success: false,
+        error: {
+          message: 'Could not recognize license plate from camera',
+          code: 'CAMERA_RECOGNITION_FAILED',
+          details: recognitionResult.error
+        }
+      });
+    }
+
+    response.json({
+      success: true,
+      data: {
+        licensePlate: recognitionResult.licensePlate,
+        confidence: recognitionResult.confidence,
+        timestamp: recognitionResult.timestamp
+      },
+      message: 'License plate captured and recognized successfully'
+    });
+
+  } catch (error) {
+    console.error('Camera recognition error:', error);
+    response.status(500).json({
+      success: false,
+      error: {
+        message: 'Failed to capture from camera',
+        code: 'CAMERA_ERROR',
+        details: error.message
+      }
+    });
+  }
+});
+
+/**
+ * GET /api/parking/logs/lp-service/health
+ * Check if license plate recognition service is healthy
+ */
+parkingLogsRouter.get('/lp-service/health', async (request, response) => {
+  try {
+    const isHealthy = await LicensePlateClient.healthCheck();
+
+    response.json({
+      success: true,
+      data: {
+        healthy: isHealthy,
+        serviceUrl: LicensePlateClient.getServiceUrl(),
+        timestamp: new Date().toISOString()
+      }
+    });
+  } catch (error) {
+    response.status(500).json({
+      success: false,
+      error: {
+        message: 'Health check failed',
+        details: error.message
+      }
+    });
+  }
+});
+
+/**
  * GET /api/parking/logs/:id
  * Get single parking log by ID
  */
@@ -136,14 +312,14 @@ parkingLogsRouter.get('/:id', async (request, response) => {
 /**
  * POST /api/parking/logs
  * Create new parking log (Vehicle Entry)
- * Called by Raspberry Pi when vehicle enters
+ * Supports base64 image data for deployment
  */
-parkingLogsRouter.post('/', async (request, response) => {
+parkingLogsRouter.post('/', upload.single('image'), async (request, response) => {
   try {
     const {
       licensePlate,
       cardId,
-      image,
+      imageData,
       entryTime
     } = request.body;
 
@@ -173,11 +349,26 @@ parkingLogsRouter.post('/', async (request, response) => {
       });
     }
 
+    // Prepare image data
+    let finalImageData = imageData || null;
+    let imageMeta = null;
+
+    // If file uploaded, convert to base64
+    if (request.file) {
+      finalImageData = `data:${request.file.mimetype};base64,${request.file.buffer.toString('base64')}`;
+      imageMeta = {
+        mimeType: request.file.mimetype,
+        size: request.file.size,
+        filename: request.file.originalname
+      };
+    }
+
     // Create parking log
     const parkingLog = new ParkingLog({
       licensePlate: licensePlate.toUpperCase(),
       cardId,
-      image: image || null,
+      imageData: finalImageData,
+      imageMeta: imageMeta,
       entryTime: entryTime || Date.now()
     });
 
@@ -212,6 +403,12 @@ parkingLogsRouter.post('/', async (request, response) => {
     });
   }
 });
+
+/**
+ * PUT /api/parking/logs/:id
+ * Update parking log
+ * Use case: Correct entry data if OCR misread
+ */
 
 /**
  * PUT /api/parking/logs/:id

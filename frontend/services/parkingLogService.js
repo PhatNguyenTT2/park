@@ -46,16 +46,17 @@ const parkingLogService = {
 
   /**
    * Create new parking log (Vehicle Entry)
-   * @param {Object} logData - Parking log data
-   * @param {string} logData.licensePlate - License plate (required)
-   * @param {string} logData.cardId - Card ID (required)
-   * @param {string} logData.image - Image URL (optional)
-   * @param {Date|string} logData.entryTime - Entry time (optional, defaults to now)
+   * @param {FormData|Object} logData - Parking log data (FormData or object)
    * @returns {Promise<Object>} Created parking log data
    */
   createLog: async (logData) => {
     try {
-      const response = await axios.post(`${API_URL}/parking/logs`, logData)
+      // If logData is FormData, send with multipart/form-data header
+      const headers = logData instanceof FormData
+        ? { 'Content-Type': 'multipart/form-data' }
+        : { 'Content-Type': 'application/json' }
+
+      const response = await axios.post(`${API_URL}/parking/logs`, logData, { headers })
       return response.data
     } catch (error) {
       console.error('Error creating parking log:', error)
@@ -94,6 +95,64 @@ const parkingLogService = {
       return response.data
     } catch (error) {
       console.error('Error deleting parking log:', error)
+      throw error
+    }
+  },
+
+  /**
+   * Auto-recognize license plate from uploaded image
+   * @param {File} imageFile - Image file object
+   * @returns {Promise<Object>} Recognition result with license plate
+   */
+  recognizeFromImage: async (imageFile) => {
+    try {
+      const formData = new FormData()
+      formData.append('image', imageFile)
+
+      const response = await axios.post(
+        `${API_URL}/parking/logs/recognize`,
+        formData,
+        {
+          headers: { 'Content-Type': 'multipart/form-data' }
+        }
+      )
+
+      return response.data
+    } catch (error) {
+      console.error('Error recognizing license plate from image:', error)
+      throw error
+    }
+  },
+
+  /**
+   * Trigger camera to capture and recognize license plate
+   * @param {number} cameraId - Camera ID (default: 0)
+   * @returns {Promise<Object>} Recognition result with license plate
+   */
+  recognizeFromCamera: async (cameraId = 0) => {
+    try {
+      const response = await axios.post(
+        `${API_URL}/parking/logs/recognize/camera`,
+        { cameraId }
+      )
+
+      return response.data
+    } catch (error) {
+      console.error('Error capturing from camera:', error)
+      throw error
+    }
+  },
+
+  /**
+   * Check if license plate recognition service is healthy
+   * @returns {Promise<Object>} Health status
+   */
+  checkLPServiceHealth: async () => {
+    try {
+      const response = await axios.get(`${API_URL}/parking/logs/lp-service/health`)
+      return response.data
+    } catch (error) {
+      console.error('Error checking LP service health:', error)
       throw error
     }
   },

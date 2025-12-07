@@ -20,6 +20,17 @@ const parkingLogSchema = new mongoose.Schema({
   image: {
     type: String,
     default: null
+  },
+  // Base64 encoded image data (for deployment without file storage)
+  imageData: {
+    type: String,
+    default: null
+  },
+  // Image metadata
+  imageMeta: {
+    mimeType: { type: String },
+    size: { type: Number },
+    filename: { type: String }
   }
 }, {
   timestamps: { createdAt: true, updatedAt: true }
